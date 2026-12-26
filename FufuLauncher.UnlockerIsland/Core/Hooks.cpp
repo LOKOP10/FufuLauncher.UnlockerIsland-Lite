@@ -85,6 +85,81 @@ static void TrySwitchTouchScreen(bool enabled)
 using tSetCursor = HCURSOR(WINAPI*)(HCURSOR);
 static tSetCursor o_SetCursor = nullptr;
 
+using tSetSyncCountImpl = void (WINAPI*)(void*, int32_t);
+static std::atomic<void*> o_SetSyncCountImpl{nullptr};
+static std::atomic<void*> g_QualitySettingsInstance{nullptr};
+static std::atomic<bool> g_SetFrameCountHooked{false};
+static std::atomic<bool> g_SetSyncCountHooked{false};
+static std::atomic<bool> g_NeedApplyFrameRate{true};
+
+static void* FollowJumpAtOffset(void* address, size_t offset)
+{
+    if (!address) return nullptr;
+    __try
+    {
+        auto* bytes = static_cast<uint8_t*>(address) + offset;
+        if (bytes[0] == 0xE9)
+            return Scanner::ResolveRelative(bytes, 1, 5);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return nullptr;
+}
+
+static void* FollowJumpThunk(void* address)
+{
+    void* target = FollowJumpAtOffset(address, 0);
+    return target ? target : address;
+}
+
+static void WINAPI hk_SetFrameCount(int32_t target)
+{
+    const auto& cfg = Config::Get();
+    if (cfg.enable_fps_override)
+        target = cfg.selected_fps;
+
+    auto orig = (tSetFrameCount)o_SetFrameCount.load();
+    if (orig) SafeInvoke([&]() { orig(target); });
+}
+
+static void WINAPI hk_SetSyncCountImpl(void* self, int32_t count)
+{
+    if (self) g_QualitySettingsInstance.store(self, std::memory_order_relaxed);
+
+    if (Config::Get().enable_vsync_override)
+        count = 0;
+
+    auto orig = (tSetSyncCountImpl)o_SetSyncCountImpl.load();
+    if (orig) SafeInvoke([&]() { orig(self, count); });
+}
+
+static void ApplyFrameRateSettings()
+{
+    const auto& cfg = Config::Get();
+
+    if (cfg.enable_vsync_override)
+    {
+        auto setSync = (tSetSyncCount)o_SetSyncCount.load();
+        if (IsValid(setSync))
+        {
+            SafeInvoke([&]() { setSync(0); });
+        }
+        else
+        {
+            auto setSyncImpl = (tSetSyncCountImpl)o_SetSyncCountImpl.load();
+            void* instance = g_QualitySettingsInstance.load(std::memory_order_relaxed);
+            if (IsValid(setSyncImpl) && instance)
+                SafeInvoke([&]() { setSyncImpl(instance, 0); });
+        }
+    }
+
+    if (cfg.enable_fps_override)
+    {
+        auto setFps = (tSetFrameCount)o_SetFrameCount.load();
+        if (IsValid(setFps))
+            SafeInvoke([&]() { setFps(cfg.selected_fps); });
+    }
+}
+
 static HCURSOR WINAPI hk_SetCursor(HCURSOR cursor)
 {
     const bool touchMode = g_TouchScreenInit.load(std::memory_order_relaxed);
@@ -529,21 +604,28 @@ void WINAPI hk_ChangeFov(void* __this, float value)
 
     UpdatePageShortcuts();
 
-    if (cfg.enable_vsync_override)
+    if (g_NeedApplyFrameRate.exchange(false, std::memory_order_acq_rel))
     {
-        auto setSync = (tSetSyncCount)o_SetSyncCount.load();
-        if (IsValid(setSync)) SafeInvoke([&]() { setSync(0); });
+        ApplyFrameRateSettings();
+    }
+    else
+    {
+        if (!g_SetSyncCountHooked.load(std::memory_order_relaxed) && cfg.enable_vsync_override)
+        {
+            auto setSync = (tSetSyncCount)o_SetSyncCount.load();
+            if (IsValid(setSync)) SafeInvoke([&]() { setSync(0); });
+        }
+
+        if (!g_SetFrameCountHooked.load(std::memory_order_relaxed) && cfg.enable_fps_override)
+        {
+            auto setFps = (tSetFrameCount)o_SetFrameCount.load();
+            if (IsValid(setFps)) SafeInvoke([&]() { setFps(cfg.selected_fps); });
+        }
     }
 
     if (g_GameUpdateInit.load() && g_TouchScreenInit.load() != cfg.use_touch_screen)
     {
         TrySwitchTouchScreen(cfg.use_touch_screen);
-    }
-
-    if (cfg.enable_fps_override)
-    {
-        auto setFps = (tSetFrameCount)o_SetFrameCount.load();
-        if (IsValid(setFps)) SafeInvoke([&]() { setFps(cfg.selected_fps); });
     }
 
     bool isAimingCamera = value <= 30.0f;
@@ -569,6 +651,38 @@ bool Hooks::Init()
 
     if (MH_Initialize() != MH_OK) return false;
 
+    if (Offsets::IsDynamicFallback)
+    {
+        g_SetFrameCountHooked.store(false, std::memory_order_relaxed);
+        g_SetSyncCountHooked.store(false, std::memory_order_relaxed);
+
+        InstallGameHook("GetFrameCount", Offsets::DynamicGetFrameCount, hk_GetFrameCount, o_GetFrameCount);
+        if (Offsets::DynamicSetFrameCount)
+        {
+            InstallGameHook("SetFrameCount", Offsets::DynamicSetFrameCount, hk_SetFrameCount, o_SetFrameCount);
+            if (o_SetFrameCount.load() != nullptr)
+                g_SetFrameCountHooked.store(true, std::memory_order_relaxed);
+        }
+        if (Offsets::DynamicSetSyncCountImpl)
+        {
+            InstallGameHook("SetSyncCountImpl", Offsets::DynamicSetSyncCountImpl, hk_SetSyncCountImpl, o_SetSyncCountImpl);
+            if (o_SetSyncCountImpl.load() != nullptr)
+                g_SetSyncCountHooked.store(true, std::memory_order_relaxed);
+        }
+        InstallGameHook("ChangeFOV", Offsets::DynamicChangeFOV, hk_ChangeFov, o_ChangeFov);
+
+        VolumetricCloud::Init();
+        TransparentJitter::Init();
+
+        if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK)
+        {
+            std::cout << "[SCAN] MH_EnableHook Failed!" << '\n';
+            return false;
+        }
+        g_NeedApplyFrameRate.store(true, std::memory_order_release);
+        return true;
+    }
+
 #ifdef _M_X64
     if (Config::Get().enable_anti_censor)
         AntiCensor::Init();
@@ -586,9 +700,19 @@ bool Hooks::Init()
         }
     }
 
+    g_SetFrameCountHooked.store(false, std::memory_order_relaxed);
+    g_SetSyncCountHooked.store(false, std::memory_order_relaxed);
+
     StoreGameAddress("GameObject.get_active", Game73::GetActive.Resolve(), p_GetActive);
     InstallGameHook("GetFrameCount", Game73::GetFrameCount.Resolve(), hk_GetFrameCount, o_GetFrameCount);
-    StoreGameAddress("SetFrameCount", Game73::SetFrameCount.Resolve(), o_SetFrameCount);
+
+    void* setFrameTarget = FollowJumpThunk(Game73::SetFrameCount.Resolve());
+    if (setFrameTarget)
+    {
+        InstallGameHook("SetFrameCount", setFrameTarget, hk_SetFrameCount, o_SetFrameCount);
+        if (o_SetFrameCount.load() != nullptr)
+            g_SetFrameCountHooked.store(true, std::memory_order_relaxed);
+    }
     InstallGameHook("ChangeFOV", Game73::ChangeFOV.Resolve(), hk_ChangeFov, o_ChangeFov);
 
     auto* load = Game73::InputRoot.Resolve();
@@ -611,7 +735,15 @@ bool Hooks::Init()
         InstallGameHook("OpenTeam", Game73::OpenTeam.Resolve(), hk_OpenTeam, o_OpenTeam);
     InstallGameHook("DisplayFog", Game73::DisplayFog.Resolve(), hk_DisplayFog, o_DisplayFog);
     InstallGameHook("PlayerPerspective", Game73::PlayerPerspective.Resolve(), hk_PlayerPerspective, o_PlayerPerspective);
-    StoreGameAddress("SetSyncCount", Game73::SetSyncCount.Resolve(), o_SetSyncCount);
+    void* setSyncWrapper = Game73::SetSyncCount.Resolve();
+    StoreGameAddress("SetSyncCount", setSyncWrapper, o_SetSyncCount);
+    void* setSyncImpl = FollowJumpAtOffset(setSyncWrapper, 0x17);
+    if (setSyncImpl)
+    {
+        InstallGameHook("SetSyncCountImpl", setSyncImpl, hk_SetSyncCountImpl, o_SetSyncCountImpl);
+        if (o_SetSyncCountImpl.load() != nullptr)
+            g_SetSyncCountHooked.store(true, std::memory_order_relaxed);
+    }
     StoreGameAddress("CheckCanOpenMap", Game73::CheckCanOpenMap.Resolve(), p_CheckCanOpenMap);
     ResinChoices::Init();
     StoreGameAddress("StringNew", Game73::StringNew.Resolve(), p_StringNew);
@@ -723,6 +855,7 @@ bool Hooks::Init()
         return false;
     }
 
+    g_NeedApplyFrameRate.store(true, std::memory_order_release);
     return true;
 }
 
@@ -731,6 +864,7 @@ bool Hooks::IsGameUpdateInit() { return o_GetFrameCount.load() != nullptr; }
 void Hooks::TriggerReloadPopup()
 {
     ApplyProfilePrivacyState();
+    g_NeedApplyFrameRate.store(true, std::memory_order_release);
     g_RequestReloadPopup.store(true);
 }
 

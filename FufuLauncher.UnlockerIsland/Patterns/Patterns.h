@@ -40,6 +40,11 @@ namespace GameStrings
 namespace Offsets
 {
     extern bool IsOS;
+    extern bool IsDynamicFallback;
+    extern void* DynamicGetFrameCount;
+    extern void* DynamicSetFrameCount;
+    extern void* DynamicSetSyncCountImpl;
+    extern void* DynamicChangeFOV;
 
     struct RegionalOffset
     {
